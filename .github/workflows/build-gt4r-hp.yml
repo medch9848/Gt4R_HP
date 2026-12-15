@@ -1,0 +1,111 @@
+name: Build GT4R 0.2.1 HP Display APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      GT4R_VERSION_SUFFIX: -hp
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
+    steps:
+      - name: Checkout original GT4 Revisited 0.2.1 and shared engine
+        uses: actions/checkout@v4
+        with:
+          repository: matt-pulsipher/GT4-revisited
+          ref: bc744068de0152f7cae3c53c7928900edaaaa641
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply HP display patch
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-hp.patch <<'GT4R_PATCH'
+          --- a/src/gt4r/app/car_picker.cpp
+          +++ b/src/gt4r/app/car_picker.cpp
+          @@ -6,6 +6,8 @@
+           
+           #include "app/ui_font.h"
+           #include "base/log.h"
+          +#include "gt4r/formats/db/car_parts.h"
+          +#include "gt4r/menu/game.h"
+           #include "gt4r/menu/project.h"
+           #include "gt4r/menu/save_editor.h"
+           
+          @@ -24,6 +26,26 @@
+           
+           CarCatalog::~CarCatalog() = default;
+           
+          +namespace {
+          +
+          +// Read the stock engine from the active database, which includes enabled mod cars.
+          +// Match the game's HP conversion and positive-value truncation used in its dealer specs.
+          +int stock_power_hp(db::SpecDb& db, const std::string& label) {
+          +    try {
+          +        const auto parts = db::car_parts(db, label);
+          +        if (!parts) return 0;
+          +        const auto engine = db::Engine::read(db::part_row(db, parts->part(db::PartTable::Engine)));
+          +        if (!engine) return 0;
+          +        const float ps = engine->catalog_ps ? float(engine->catalog_ps) : engine->peak().ps;
+          +        return ps > 0 ? int(ps * menu::power_unit_of("HP").factor) : 0;
+          +    } catch (const std::exception& e) {
+          +        LOG_WARN("Car picker: the power of %s: %s", label.c_str(), e.what());
+          +        return 0;
+          +    }
+          +}
+          +
+          +} // namespace
+          +
+           menu::RuntimeConfig menus_config(App& app, const std::string& project) {
+               menu::RuntimeConfig config;
+               gt3r::Vfs* vfs = app.vfs();
+          @@ -88,6 +110,8 @@
+                       c->cars_.push_back(std::move(k));
+                   }
+               }
+          +    // Both GT4 and Prologue use the normalized parts tables. The catalog is rebuilt on mod changes.
+          +    for (Car& car : c->cars_) car.power_hp = stock_power_hp(*sdb, car.label);
+               c->paints_.resize(c->cars_.size()), c->paints_read_.assign(c->cars_.size(), false);
+               kept = c;
+               return kept;
+          @@ -170,6 +194,9 @@
+                       for (const std::string& line : Ui::wrap(shown->name, 180)) ui.text(446, y, line, colors::kText), y += 12;
+                       if (!shown->maker.empty()) ui.text(446, y + 2, shown->maker, colors::kDim), y += 14;
+                       if (shown->year > 0) ui.text(446, y + 2, std::to_string(shown->year), colors::kDim), y += 14;
+          +            const std::string power = shown->power_hp > 0 ? std::to_string(shown->power_hp) + " HP" : "N/A";
+          +            ui.text(446, y + 5, "Power: " + power, shown->power_hp > 0 ? colors::kAccent : colors::kDim);
+          +            y += 19;
+                       if (car_ && rows_.selected >= 0) {
+                           const std::vector<CarCatalog::Paint>& p = cars_->paints(car_->label);
+                           if (rows_.selected < int(p.size()) && (p[size_t(rows_.selected)].rgb != std::array<u8, 3>{} || p[size_t(rows_.selected)].name.rfind("Color ", 0) != 0)) {
+          --- a/src/gt4r/app/car_picker.h
+          +++ b/src/gt4r/app/car_picker.h
+          @@ -45,6 +45,7 @@
+                   std::string maker_key;          // its key ("toyota": Arcade's car lists' names)
+                   int year = 0;
+                   u32 price = 0;
+          +        int power_hp = 0;              // stock catalog power in mechanical HP (0: unavailable)
+               };
+               // The catalog of the app's disc, read once and kept while that disc is open.
+               static std::shared_ptr<CarCatalog> of(App& app);
+          GT4R_PATCH
+          git apply --check /tmp/gt4r-hp.patch
+          git apply /tmp/gt4r-hp.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+      - name: Fetch SDL
+        run: android/fetch-sdl.sh
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GT4R-0.2.1-HP-Android
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

@@ -1,0 +1,566 @@
+name: Build GT4R 0.2.1 HP + Grid8 Police Siren APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      GT4R_VERSION_SUFFIX: -hp.grid8policesiren
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
+    steps:
+      - name: Checkout original GT4 Revisited 0.2.1 and shared engine
+        uses: actions/checkout@v4
+        with:
+          repository: matt-pulsipher/GT4-revisited
+          ref: bc744068de0152f7cae3c53c7928900edaaaa641
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply HP display patch
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-hp.patch <<'GT4R_PATCH'
+          --- a/src/gt4r/app/car_picker.cpp
+          +++ b/src/gt4r/app/car_picker.cpp
+          @@ -6,6 +6,8 @@
+           
+           #include "app/ui_font.h"
+           #include "base/log.h"
+          +#include "gt4r/formats/db/car_parts.h"
+          +#include "gt4r/menu/game.h"
+           #include "gt4r/menu/project.h"
+           #include "gt4r/menu/save_editor.h"
+           
+          @@ -24,6 +26,26 @@
+           
+           CarCatalog::~CarCatalog() = default;
+           
+          +namespace {
+          +
+          +// Read the stock engine from the active database, which includes enabled mod cars.
+          +// Match the game's HP conversion and positive-value truncation used in its dealer specs.
+          +int stock_power_hp(db::SpecDb& db, const std::string& label) {
+          +    try {
+          +        const auto parts = db::car_parts(db, label);
+          +        if (!parts) return 0;
+          +        const auto engine = db::Engine::read(db::part_row(db, parts->part(db::PartTable::Engine)));
+          +        if (!engine) return 0;
+          +        const float ps = engine->catalog_ps ? float(engine->catalog_ps) : engine->peak().ps;
+          +        return ps > 0 ? int(ps * menu::power_unit_of("HP").factor) : 0;
+          +    } catch (const std::exception& e) {
+          +        LOG_WARN("Car picker: the power of %s: %s", label.c_str(), e.what());
+          +        return 0;
+          +    }
+          +}
+          +
+          +} // namespace
+          +
+           menu::RuntimeConfig menus_config(App& app, const std::string& project) {
+               menu::RuntimeConfig config;
+               gt3r::Vfs* vfs = app.vfs();
+          @@ -88,6 +110,8 @@
+                       c->cars_.push_back(std::move(k));
+                   }
+               }
+          +    // Both GT4 and Prologue use the normalized parts tables. The catalog is rebuilt on mod changes.
+          +    for (Car& car : c->cars_) car.power_hp = stock_power_hp(*sdb, car.label);
+               c->paints_.resize(c->cars_.size()), c->paints_read_.assign(c->cars_.size(), false);
+               kept = c;
+               return kept;
+          @@ -170,6 +194,9 @@
+                       for (const std::string& line : Ui::wrap(shown->name, 180)) ui.text(446, y, line, colors::kText), y += 12;
+                       if (!shown->maker.empty()) ui.text(446, y + 2, shown->maker, colors::kDim), y += 14;
+                       if (shown->year > 0) ui.text(446, y + 2, std::to_string(shown->year), colors::kDim), y += 14;
+          +            const std::string power = shown->power_hp > 0 ? std::to_string(shown->power_hp) + " HP" : "N/A";
+          +            ui.text(446, y + 5, "Power: " + power, shown->power_hp > 0 ? colors::kAccent : colors::kDim);
+          +            y += 19;
+                       if (car_ && rows_.selected >= 0) {
+                           const std::vector<CarCatalog::Paint>& p = cars_->paints(car_->label);
+                           if (rows_.selected < int(p.size()) && (p[size_t(rows_.selected)].rgb != std::array<u8, 3>{} || p[size_t(rows_.selected)].name.rfind("Color ", 0) != 0)) {
+          --- a/src/gt4r/app/car_picker.h
+          +++ b/src/gt4r/app/car_picker.h
+          @@ -45,6 +45,7 @@
+                   std::string maker_key;          // its key ("toyota": Arcade's car lists' names)
+                   int year = 0;
+                   u32 price = 0;
+          +        int power_hp = 0;              // stock catalog power in mechanical HP (0: unavailable)
+               };
+               // The catalog of the app's disc, read once and kept while that disc is open.
+               static std::shared_ptr<CarCatalog> of(App& app);
+          GT4R_PATCH
+          git apply --check /tmp/gt4r-hp.patch
+          git apply /tmp/gt4r-hp.patch
+      - name: Apply experimental 8-car grid patch
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-grid8.patch <<'GT4R_GRID8_PATCH'
+          --- a/src/gt4r/app/screen_quick_race.cpp
+          +++ b/src/gt4r/app/screen_quick_race.cpp
+          @@ -521,6 +521,8 @@
+                   } catch (const std::exception& e) {
+                       LOG_WARN("Quick race: the course's field: %s", e.what());
+                   }
+          +        // Extended fields only on full-size GT4 courses; retain the disc limits for smaller courses.
+          +        if (!prologue_ && n >= 6) n = 8;
+                   return fields_[course] = n;
+               }
+               void fit_field() {
+          @@ -545,7 +547,7 @@
+                       set("ArcadeProject::CarRoot", "current_col", Value::integer(custom_.car.paint));
+                       set("ArcadeProject::GameRoot", "current_game", Value::string("SingleRace"));
+                       q.course = custom_.course, q.car = custom_.car.label, q.paint = custom_.car.paint, q.enemy_level = std::clamp(fill_level_, -10, 10);
+          -            q.difficulty = "NORMAL", q.overwrite_enemy_num = 0, q.max_entry = count + 1, q.entries.clear(), q.entry_paints.clear();
+          +            q.difficulty = "NORMAL", q.overwrite_enemy_num = 0, q.max_entry = std::min(count + 1, 6), q.entries.clear(), q.entry_paints.clear();
+                       call(vm, "ArcadeProject::GameRoot::set_enemy_cars", {Value::string(custom_.course)});
+                       std::vector<PickedCar> drawn;
+                       for (int i = 1; i <= q.overwrite_enemy_num && i < int(q.entries.size()); ++i)
+          @@ -555,6 +557,7 @@
+                           return;
+                       }
+                       std::vector<PickedCar> out = drawn;
+          +            if (out.size() > size_t(count)) out.resize(size_t(count));
+                       for (size_t k = out.size(); k < size_t(count) && k < custom_.opponents.size(); ++k) out.push_back(custom_.opponents[k]);
+                       while (int(out.size()) < count) out.push_back(drawn[out.size() % drawn.size()]);
+                       custom_.opponents = out;
+          --- a/src/gt4r/app/screen_race.cpp
+          +++ b/src/gt4r/app/screen_race.cpp
+          @@ -440,7 +440,7 @@
+           
+           // The event's grid (the opponents drawn from its pool, the player last), each opponent with its pool's
+           // parts, settings and paint (docs/specs/ai.md "Who races"), and the drivers' pace.
+          -void draw_grid(App& app, Setup& setup, const menu::RaceRequest& q) {
+          +void draw_grid(App& app, Setup& setup, const menu::RaceRequest& q, bool extend_single = false) {
+               db::SpecDb* sdb = app.db();
+               if (!sdb) return;
+               try {
+          @@ -474,6 +474,13 @@
+                           if (!grid[i].player && grid[i].paint < 0) grid[i].paint = paints[i];
+                           if (!grid[i].player && !rows[i].empty()) grid[i].enemy = rows[i]; // (its parts and settings: sim::ai::entry_equipment)
+                       }
+          +        // Single Race keeps the original selection algorithm, then repeats two of its
+          +        // opponents for the experimental eight-car field. Custom Race supplies its own entries.
+          +        if (extend_single && !sdb->prologue() && sequence == "single_race" && q.max_entry >= 6 && grid.size() == 6 && grid.back().player) {
+          +            const sim::ai::GridEntry a = grid[0], b = grid[1];
+          +            grid.insert(grid.end() - 1, a);
+          +            grid.insert(grid.end() - 1, b);
+          +        }
+                   // A test or mission with other cars: its pool in order (RaceTrainingInformation 0x3ECB68: car i entry min(i, the pool's last),
+                   // without a paint of its own paint 0), entry 0 the player's car, on the grid the others in that order and the player last
+                   // (0x3ECC70; Prologue's 0x3E1C20).
+          @@ -4131,7 +4138,7 @@
+                           // A championship entered again after it was left: the field it raced (its entrants kept in the save).
+                           menu::RaceRequest grid_q = q;
+                           if (sequence_ == "championship") menu::resumed_championship_field(*menus_, grid_q);
+          -                draw_grid(app, setup_, grid_q);
+          +                draw_grid(app, setup_, grid_q, chosen->grid_slots.empty());
+                           if (!chosen->grid_slots.empty() && chosen->grid_slots.size() == setup_.opponents.size() + 1) setup_.grid_slots = chosen->grid_slots;
+                           // A kept championship taken up again lines up by its entrants' cars; a new one in its drawn order
+                           // (menu::championship_start_places).
+          @@ -5858,6 +5865,7 @@
+                       }
+                       w.race_label = championship_race();
+                   }
+          +        if (n > 6 && sequence_ == "single_race") w.set("IsBSpec", 0); // stock monitor has six rows
+                   if ((sequence_ == "single_race" || sequence_ == "time_trial") && !quick_tune_filled_) fill_quick_tune(w);
+                   if (sequence_ != "single_race") {
+                       w.set("prize", 0);
+          @@ -6812,6 +6820,8 @@
+                   result_tried_ = true, result_exit_ = false, points_phase_ = 0, ranking_shown_.clear();
+                   trophy_kind_ = -1, inset_shown_ = true;
+                   entered_name_.clear();
+          +        // The disc movie has only six result slots. Use the existing full-field list instead.
+          +        if (race_->car_count() > 6) return;
+                   if (!result_movie_) {
+                       try {
+                           for (const std::string& path : race_movie(app, "result.strb"))
+          @@ -7012,7 +7022,7 @@
+                       const std::string t = r.finished ? race::format_lap_time(r.total_ms) : std::string("--'--.---");
+                       ui.text_right(x + w - 12, ry, t, c);
+                   }
+          -        ui.text_center(y + h + 4, Ui::expand_prompts("{Cross}: OK"), colors::kDim);
+          +        ui.text_center(y + h + 4, Ui::expand_prompts(online_ && gt3r::net::online().is_host() && !online_->lost() && !online_->all_done() ? "{Square}: Leave race" : "{Cross}: OK"), colors::kDim);
+               }
+           
+               // Prologue's license tests that start on the move: the player's car from its row, the others' from the test's case.
+          --- a/src/gt4r/sim/session.cpp
+          +++ b/src/gt4r/sim/session.cpp
+          @@ -257,6 +257,24 @@
+                       if (ground_->at_place(at.pos, h)) at.pos.y = h.point.y;
+                   } else if (gt4_rules_ && size_t(want) < road_->grid.size()) {
+                       at = road_->grid[size_t(want)]; // (the place as the road has it: the set-up's query finds the road from 5 m above)
+          +        } else if (gt4_rules_ && want >= 6 && size_t(want) >= road_->grid.size()) {
+          +            // Additional cars start in single file behind the last real grid place, following the road.
+          +            at = places.back();
+          +            float v = 0;
+          +            bool placed = false;
+          +            if (road_->length > 0 && ground_->distance_along(at.pos, v)) {
+          +                v = std::fmod(v - 10.0f * float(size_t(want) - road_->grid.size() + 1), road_->length);
+          +                if (v < 0) v += road_->length;
+          +                Vec3 point, dir, middle;
+          +                ground_->middle_at(v, point, dir);
+          +                if (ground_->road_middle(v, start.material, point, middle)) point = middle;
+          +                GroundHit h;
+          +                if (ground_->at_place(point, h)) {
+          +                    at.pos = point, at.pos.y = h.point.y, at.heading = std::atan2(dir.x, dir.z);
+          +                    placed = true;
+          +                }
+          +            }
+          +            if (!placed) throw std::runtime_error("session: no safe extra grid place on this course");
+                   } else if (size_t(want) >= places.size()) {
+                       at = places[0];
+                       const float back = 8.0f * float(want);
+          --- a/src/gt4r/net/lobby.h
+          +++ b/src/gt4r/net/lobby.h
+          @@ -24,7 +24,7 @@
+           
+           namespace gt4r::net {
+           
+          -constexpr int kMaxLobbyPlayers = 6; // (the pregrid page's slots; the grid's places)
+          +constexpr int kMaxLobbyPlayers = 8; // experimental extended-grid build
+           constexpr int kTireKinds = 13;         // the tire kinds 0 .. 12 (sim::tire_kind; the words Tire_00 .. Tire_12)
+           constexpr u16 kAllTires = (1u << kTireKinds) - 1;
+           
+          --- a/src/gt4r/net/discovery.h
+          +++ b/src/gt4r/net/discovery.h
+          @@ -20,7 +20,7 @@
+               std::string address; // "192.168.1.5:47634", to join
+               std::string name;    // the host's
+               std::string disc;    // its disc's id (net::online_disc)
+          -    int players = 0, limit = 6;
+          +    int players = 0, limit = 8;
+               bool open = true;    // not racing
+               double heard_ms = 0; // its last answer (gt3r::net::now_ms)
+           };
+          @@ -44,7 +44,7 @@
+               struct Answer {
+                   u16 port = kLanPort;
+                   std::string name, disc;
+          -        int players = 1, limit = 6;
+          +        int players = 1, limit = 8;
+                   bool open = true;
+               };
+               // Each frame: the host's answers; the guest's questions (one a second) and what came back.
+          --- a/src/gt4r/net/presence_text.cpp
+          +++ b/src/gt4r/net/presence_text.cpp
+          @@ -52,7 +52,7 @@
+                   }
+               }
+               t.state = state;
+          -    if (r.online) t.party_size = r.players, t.party_max = 6; // (six players at most: the pregrid's slots)
+          +    if (r.online) t.party_size = r.players, t.party_max = 8; // experimental extended grid
+               return t;
+           }
+           
+          --- a/src/gt4r/app/screen_menu_viewer.cpp
+          +++ b/src/gt4r/app/screen_menu_viewer.cpp
+          @@ -162,7 +162,7 @@
+                   if (const net::Lobby& l = net::lobby(); l.active()) { // the Multi-LAN Race's lobby, whatever page is up
+                       t.details = "Multi-LAN Race";
+                       t.state = l.host() ? "Hosting a lobby" : "In a lobby";
+          -            t.party_size = l.count(), t.party_max = 6; // (six players at most: the pregrid's slots)
+          +            t.party_size = l.count(), t.party_max = 8; // experimental extended grid
+                   }
+                   return !t.details.empty();
+               }
+          --- a/src/gt4r/net/identity.cpp
+          +++ b/src/gt4r/net/identity.cpp
+          @@ -42,10 +42,10 @@
+               if (info.verified && !info.modified)
+                   for (const RegionGroup& g : kGroups)
+                       if (info.region == g.region) {
+          -                d.id = g.id, d.name = g.name;
+          +                d.id = std::string(g.id) + "-grid8", d.name = g.name;
+                           return d;
+                       }
+          -    d.id = "gt4:" + info.digest, d.name = kCopyName;
+          +    d.id = "gt4:" + info.digest + "-grid8", d.name = kCopyName;
+               return d;
+           }
+           
+          --- a/src/gt4r/app/race_hud.cpp
+          +++ b/src/gt4r/app/race_hud.cpp
+          @@ -934,7 +934,7 @@
+               const Picture& target = picture("point_target");
+               const Picture& rival = picture("point_rival");
+               const bool lettered = s.letters.size() == s.cars.size() && !s.letters.empty(); // (the network races': carptr_0 .. carptr_5)
+          -    auto letter = [&](size_t i) -> const Picture& { return picture("carptr_" + std::to_string(std::clamp(s.letters[i], 0, 5))); };
+          +    auto letter = [&](size_t i) -> const Picture& { return s.letters[i] >= 0 && s.letters[i] < 6 ? picture("carptr_" + std::to_string(s.letters[i])) : i == 0 ? target : rival; };
+               if (!s.cars.empty() && !lettered) marker(target, s.cars[0], 0x80000000u, s.opacity); // the player's, black, under the map
+               SDL_SetTextureColorMod(map_texture, 255, 255, 255);
+               SDL_SetTextureAlphaMod(map_texture, u8(255 * std::clamp(s.opacity, 0.0f, 1.0f)));
+          --- a/src/gt4r/app/screen_online_lobby.cpp
+          +++ b/src/gt4r/app/screen_online_lobby.cpp
+          @@ -15,6 +15,7 @@
+           #include "base/config.h"
+           #include "base/log.h"
+           #include "gt4r/audio/app_sound.h"
+          +#include "gt4r/formats/db/specdb.h"
+           #include "gt4r/menu/game.h"
+           #include "gt4r/menu/game_network.h"
+           #include "gt4r/menu/runtime.h"
+          @@ -453,6 +454,14 @@
+               }
+               std::string start_problem() override {
+                   net::Lobby& l = net::lobby();
+          +        if (l.count() > 6) {
+          +            db::SpecDb* db = app_.db();
+          +            const auto* labels = db ? db->labels("COURSE") : nullptr;
+          +            const auto* table = db ? db->table("COURSE") : nullptr;
+          +            const auto id = labels ? labels->id(course_label()) : std::nullopt;
+          +            const ByteSpan row = table && id ? table->row(*id) : ByteSpan{};
+          +            if (row.size() <= 0x11 || row[0x11] < 6) return "Choose a full-size course for more than six players.";
+          +        }
+                   for (int i = 0; i < l.count(); ++i)
+                       if (const std::string why = l.car_problem(i); !why.empty())
+                           return (i == l.my_index() ? std::string("Your car") : l.name(i) + "'s car") + ": " + why;
+          --- a/tests/test_net_lobby.cpp
+          +++ b/tests/test_net_lobby.cpp
+          @@ -256,11 +256,11 @@
+               CHECK(host.lobby.synced() && guests[0]->lobby.synced());
+               CHECK(pump(all, [&] { return guests[1]->lobby.all_connected(); }));
+               CHECK(host.lobby.name(1) == "Bob" && host.lobby.name(2) == "Bob (2)" && guests[1]->lobby.name(2) == "Bob (2)");
+          -    for (const char* n : {"Cid", "Dee", "Eve", "Fay"}) join(n);
+          -    CHECK(pump(all, [&] { return host.lobby.count() == 6 && guests[5]->lobby.closed(); }, 12000));
+          -    CHECK(guests[5]->lobby.take_error().find("full") != std::string::npos && !guests[4]->lobby.closed());
+          +    for (const char* n : {"Cid", "Dee", "Eve", "Fay", "Gus", "Hal"}) join(n);
+          +    CHECK(pump(all, [&] { return host.lobby.count() == 8 && guests[7]->lobby.closed(); }, 12000));
+          +    CHECK(guests[7]->lobby.take_error().find("full") != std::string::npos && !guests[6]->lobby.closed());
+               host.session.kick(host.lobby.id_of(1));
+          -    CHECK(pump(all, [&] { return guests[0]->lobby.closed() && host.lobby.count() == 5 && guests[1]->lobby.count() == 5; }));
+          +    CHECK(pump(all, [&] { return guests[0]->lobby.closed() && host.lobby.count() == 7 && guests[1]->lobby.count() == 7; }));
+               CHECK(guests[0]->lobby.take_error().find("emoved by the host") != std::string::npos);
+               CHECK(host.lobby.name(1) == "Bob");
+           }
+          @@ -271,7 +271,7 @@
+               changed.modified = true, changed.digest = "0022";
+               pro.game = Game::Prologue;
+               const auto a = net::online_disc(gt4), b = net::online_disc(changed);
+          -    CHECK(a && a->id == "gt4" && b && b->id == "gt4:0022" && !net::online_disc(pro));
+          +    CHECK(a && a->id == "gt4-grid8" && b && b->id == "gt4:0022-grid8" && !net::online_disc(pro));
+               for (const auto& d : {a, b}) CHECK(d && d->name.find("Gran") == std::string::npos && d->name.find("4") == std::string::npos);
+               // The releases meet by region group: the US and Korean releases together, every other region on its own; a modified
+               // copy of any of them meets only its own files.
+          @@ -280,15 +280,15 @@
+                   d.verified = !modified, d.modified = modified, d.digest = "0033", d.region = region;
+                   return net::online_disc(d);
+               };
+          -    CHECK(release("us")->id == "gt4" && release("kr")->id == "gt4");
+          -    std::vector<std::string> ids{"gt4"};
+          +    CHECK(release("us")->id == "gt4-grid8" && release("kr")->id == "gt4-grid8");
+          +    std::vector<std::string> ids{"gt4-grid8"};
+               for (const char* r : {"uk", "jp", "cn", "tw"}) {
+                   const auto d = release(r);
+                   CHECK(d && std::find(ids.begin(), ids.end(), d->id) == ids.end());
+                   CHECK(d->name.find("Gran") == std::string::npos && d->name.find("4") == std::string::npos);
+                   ids.push_back(d->id);
+               }
+          -    CHECK(release("uk", true)->id == "gt4:0033");
+          +    CHECK(release("uk", true)->id == "gt4:0033-grid8");
+               // Two of our discs that do not meet: the player reads both.
+               CHECK(net::refusal_text(gt3r::net::disc_mismatch(*release("uk"), *release("us")), false) ==
+                     "The host's disc is the European release, this one the US or Korean release: only discs of one region race each other.");
+          --- a/tests/test_updates.cpp
+          +++ b/tests/test_updates.cpp
+          @@ -168,7 +168,7 @@
+               r = {};
+               r.online = true, r.players = 3, r.course = "Fuji", r.cars = 3, r.place = 3, r.lap = 1, r.laps = 2, r.car = "A";
+               t = net::race_presence(r);
+          -    CHECK(t.details == "Multi-LAN Race · Fuji" && t.state == "A · Lap 1/2 · 3rd of 3" && t.party_size == 3 && t.party_max == 6);
+          +    CHECK(t.details == "Multi-LAN Race · Fuji" && t.state == "A · Lap 1/2 · 3rd of 3" && t.party_size == 3 && t.party_max == 8);
+               CHECK(net::race_presence({}).details == "Driving");
+               r = {};
+               r.car = "Ford Ka `01", r.course = "Tsukuba";
+          --- a/android/app/src/debug/res/values/strings.xml
+          +++ b/android/app/src/debug/res/values/strings.xml
+          @@ -1,4 +1,4 @@
+           <resources>
+               <!-- A debug build's name in the launcher and the Files app: it sits beside the release copy -->
+          -    <string name="app_name">GT4R Debug</string>
+          +    <string name="app_name">GT4R Grid8 Fix</string>
+           </resources>
+          --- a/android/app/build.gradle
+          +++ b/android/app/build.gradle
+          @@ -109,7 +109,7 @@
+                   // A debug build is its own app (org.gt4revisited.gt4r.debug, "GT4R Debug" in the launcher,
+                   // src/debug/res): it installs beside a release copy, which keeps its own saves and settings.
+                   debug {
+          -            applicationIdSuffix '.debug'
+          +            applicationIdSuffix '.debug.grid8fix'
+                       externalNativeBuild {
+                           cmake {
+                               arguments '-DCMAKE_BUILD_TYPE=RelWithDebInfo'
+          GT4R_GRID8_PATCH
+          git apply --check /tmp/gt4r-grid8.patch
+          git apply /tmp/gt4r-grid8.patch
+      - name: Fix six-slot pre-race menu for extended grids
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-grid8-ui-fix.patch <<'GT4R_GRID8_UI_FIX'
+          --- a/src/gt4r/app/screen_race.cpp
+          +++ b/src/gt4r/app/screen_race.cpp
+          @@ -4328,6 +4328,10 @@
+                   // configuration script's, run by menus booted for it).
+                   if (!setup_.playlist) setup_.playlist = new_game_playlist(app);
+                   if (setup_.scripted) start(app);
+          +        // Keep the actual loading error visible to the calling menu, rather than popping it
+          +        // during construction before the extended race screen has been pushed.
+          +        if (chosen && !setup_.online && sequence_ == "single_race" && setup_.cars > 6 && !race_)
+          +            throw std::runtime_error("Grid8: " + error_);
+                   // A new championship's field kept in its series from its start (menu::record_championship_field), so that leaving it
+                   // before its first race keeps the same opponents.
+                   if (menus_ && sequence_ == "championship" && race_) menu::record_championship_field(*menus_, race_field());
+          @@ -4343,6 +4347,14 @@
+                       if (!saved_replay_ || !race_) leave_to_menus(app);
+                   } else if (menus_ && sequence_ == "race_view") {
+                       if (!race_) leave_to_menus(app);
+          +        } else if (menus_ && race_ && sequence_ == "single_race" && race_->car_count() > 6) {
+          +            // The disc's quick-arcade / quick-share icon scripts only have six widgets.
+          +            // Never pass the extended field into that project. The player has already
+          +            // chosen a car and transmission; use the same native start command directly.
+          +            LOG_INFO("Grid8: starting %zu cars without the six-slot pre-race menu", race_->car_count());
+          +            fill_quick_work(0);
+          +            menus_->game().during_quick_menu = false;
+          +            start_run(false);
+                   } else if (menus_ && race_) {
+                       painter_ = make_menu_painter(app);
+                       // The Analyzer's course map (RaceCourseMapFace): the course's map at the face's place, the tracks' marks at the
+          @@ -4592,7 +4604,7 @@
+                       if (leave) {
+                           result_.reset();
+                           report_result();
+          -                race_->end_run(!demo_ && (sequence_.empty() || sequence_ == "single_race" || sequence_ == "solo_event" || sequence_ == "championship"));
+          +                race_->end_run(race_->car_count() <= 6 && !demo_ && (sequence_.empty() || sequence_ == "single_race" || sequence_ == "solo_event" || sequence_ == "championship"));
+                           if (!race_->replaying()) return finish_run(app);
+                       }
+                   } else if (m.pressed(PadButton::Start) && !paused_) {
+          @@ -5806,6 +5818,10 @@
+               // The menus before a run (can_replay 0) or after one (1 driven, 2 watched). `refill`: the
+               // page's rows from the grid (else they stay as the run's result left them).
+               void enter_quick(int can_replay, bool refill = true, bool guide = false) {
+          +        if (sequence_ == "single_race" && race_->car_count() > 6) {
+          +            LOG_WARN("Grid8: refusing to open the original six-slot quick menu");
+          +            return leave_to_menus(app_);
+          +        }
+                   race_->stand(guide, is_license(sequence_) && !prologue_hud_ ? license_code() : std::string());
+                   guide_page_ = guide, guide_told_ = false;
+                   quick_ = true, option_ = false, spectator_ = false, paused_ = false;
+          @@ -6060,6 +6076,8 @@
+                   // (The time trial's and free run's Demonstration: its run is not offered as the page's replay; ❓ not read.)
+                   if (demo_ && (sequence_ == "time_trial" || sequence_ == "freerun")) can = 0;
+                   report_result();
+          +        // Do not reopen the same six-slot disc UI after finishing or quitting.
+          +        if (sequence_ == "single_race" && race_->car_count() > 6) return leave_to_menus(app_);
+                   if (session_kind() && !demo_) return enter_quick(can, false);
+                   enter_quick(can);
+               }
+          --- a/src/gt4r/app/screen_quick_race.cpp
+          +++ b/src/gt4r/app/screen_quick_race.cpp
+          @@ -246,6 +246,10 @@
+                       const int field = field_size(custom_.course);
+                       line(field <= 1 ? std::string("This course races one car.") : "Up to " + std::to_string(field) + " cars on this course.", colors::kDim);
+                       y += 8;
+          +            if (custom_.opponents.size() > 5) {
+          +                line("Grid8: Start goes straight to the race. The old six-car pre-race menu is skipped.", colors::kAccent);
+          +                y += 8;
+          +            }
+                       line("The opponents drive as Arcade's single race has them: the game sets no skill per driver (Arcade's difficulty chooses which cars race). Fill the grid like Arcade draws them at a level, or choose each car.", colors::kDim);
+                       if (typing_) y += 8, line("Type a name, then Enter.", colors::kAccent), line(typed_text_ + "_", colors::kText);
+                   } else if (p.kind == Page::Top)
+          GT4R_GRID8_UI_FIX
+          git apply --check /tmp/gt4r-grid8-ui-fix.patch
+          git apply /tmp/gt4r-grid8-ui-fix.patch
+      - name: Allow the Vito police mod to render day lamp glows
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-vito-flash.patch <<'VITO_FLASH_PATCH'
+          --- a/src/gt4r/app/race_world.cpp
+          +++ b/src/gt4r/app/race_world.cpp
+          @@ -326,7 +326,7 @@
+                   wheel = race::mod_car_wheel(*app.db(), entry->label, wheel);
+                   // The car's lamp level (RaceBase::vf38 0x3882F8, through RaceCarModel::vf43): the course's night flag, but the pace car
+                   // (the program's name for it, 0x68D018) always lit: its glows and lit lenses in a daytime race too.
+          -        const int lamp_level = night_ || entry->label == kPaceCar ? 1 : 0;
+          +        const int lamp_level = night_ || entry->label == kPaceCar || entry->label == "mercedes_vito_police_07" ? 1 : 0;
+                   // A mod car's body (race/mod_car_body.h): stretched, or one of its own (the time of day's: night or day).
+                   std::shared_ptr<const race::ModCarBody> mod_body;
+                   if (std::optional<race::ModCarBody> b = race::mod_car_body(*app.db(), entry->label, false, night_ ? 2 : 0, e.paint))
+          VITO_FLASH_PATCH
+          git apply --check /tmp/gt4r-vito-flash.patch
+          git apply /tmp/gt4r-vito-flash.patch
+      - name: Add independent police siren audio
+        shell: bash
+        run: |
+          cat > /tmp/gt4r-vito-siren.patch <<'VITO_SIREN_PATCH'
+          --- a/src/gt4r/audio/car_sound.h
+          +++ b/src/gt4r/audio/car_sound.h
+          @@ -280,7 +280,7 @@
+               std::shared_ptr<SoundLibrary> library_;
+               std::shared_ptr<const RaceMix> mix_;
+               CarSoundFiles files_;
+          -    LayerPlayer engine_, exhaust_, wind_;
+          +    LayerPlayer engine_, exhaust_, wind_, siren_;
+               std::shared_ptr<EngineBanks> banks_;
+               bool wind_tried_ = false, resolved_ = false;
+               int engine_level_ = 0, exhaust_level_ = 0;
+          --- a/src/gt4r/audio/car_sound.cpp
+          +++ b/src/gt4r/audio/car_sound.cpp
+          @@ -291,6 +291,8 @@
+               };
+               engine_.set_bank(bank(files_.engine));
+               exhaust_.set_bank(bank(files_.exhaust));
+          +    // The Vito mod supplies a separate, fixed-rate police siren bank.
+          +    siren_.set_bank(sound_id == 64971 ? bank(std::string("sound/siren/") + name) : nullptr);
+               engine_level_ = exhaust_level_ = 0;
+               if (!wind_tried_) {
+                   wind_tried_ = true;
+          @@ -450,6 +452,20 @@
+               feed(wind_, wind_rpm, report_.wind_gain, at_engine, doppler);
+               const bool mono = mode == OutputMode::Mono;
+               engine_.step(&mixer_, mono, effects_), exhaust_.step(&mixer_, mono, effects_), wind_.step(&mixer_, mono, effects_);
+          +    // Police siren: never use engine RPM, throttle, clutch, exhaust levels or Doppler.
+          +    // Keep the local player's siren level stable across cameras; other cars are spatial.
+          +    if (siren_.loaded()) {
+          +        if (car.live && master > 0.0f) {
+          +            const Placement at_siren = target ? Placement{} : at_body;
+          +            const float siren_gain = target ? master : std::clamp(g_body, 0.0f, 1.0f);
+          +            feed(siren_, 1000.0f, siren_gain, at_siren, 1.0f);
+          +            siren_.input().dry = true;
+          +            if (target) siren_.input().priority = 0x7FFFFFFE;
+          +            siren_.step(&mixer_, mono, effects_);
+          +        } else {
+          +            siren_.stop(mixer_);
+          +        }
+          +    }
+               if (!effects_) return;
+           
+               // The turbo's spool and the gearbox's whine, at the engine.
+          @@ -591,6 +607,7 @@
+               engine_.stop(mixer_);
+               exhaust_.stop(mixer_);
+               wind_.stop(mixer_);
+          +    siren_.stop(mixer_);
+               stop_loops();
+           }
+           
+          VITO_SIREN_PATCH
+          git apply --check /tmp/gt4r-vito-siren.patch
+          git apply /tmp/gt4r-vito-siren.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+      - name: Fetch SDL
+        run: android/fetch-sdl.sh
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GT4R-0.2.1-HP-Grid8-PoliceSiren-Android
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
